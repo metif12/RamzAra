@@ -26,10 +26,17 @@ runs:
       shell: bash
       run: |
         # rm -rf first: a half-restored or half-cloned tree is worse
-        # than none (observed once on a Windows runner: clone reported
-        # 100% yet the very next `cd` found nothing there).
-        rm -rf ~/vlang-build
-        git clone https://github.com/vlang/v ~/vlang-build
+        # than none (observed on Windows runners: clone reported
+        # success yet the very next `cd` found nothing there). Retry
+        # the clone instead of failing the job on that flake.
+        for attempt in 1 2 3; do
+          rm -rf ~/vlang-build
+          if git clone https://github.com/vlang/v ~/vlang-build && [ -d ~/vlang-build/.git ]; then
+            break
+          fi
+          echo "V clone attempt ${attempt} did not produce a checkout; retrying"
+          sleep 5
+        done
         cd ~/vlang-build || { echo 'clone produced no directory'; ls -la ~; exit 1; }
         git checkout "$V_PIN"
     - name: Build V
@@ -46,7 +53,26 @@ runs:
         fi
         if [ -x ./v -o -x ./v.exe ]; then ./v --version 2>/dev/null || ./v.exe --version || true; fi
         if [ ! -x ./v ] && [ ! -x ./v.exe ]; then
-          if [ "${{ runner.os }}" = "Windows" ]; then ./makev.bat; else make; fi
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            # makev.bat syncs the vc bootstrap snapshot to its HEAD, which
+            # drifts ahead of the pinned V tree (vc HEAD then references
+            # sources the pin does not have, e.g. stdatomic/win/atomic.h
+            # include layout changes). Pin vc to the last snapshot at or
+            # before V_PIN's commit date and build with --local so
+            # makev.bat does not sync it back. --local also skips the tcc
+            # download, so provision the bundled tcc first.
+            if [ ! -d vc ]; then git clone --quiet https://github.com/vlang/vc vc; fi
+            pin_date=$(git log -1 --format=%cI "$V_PIN")
+            vc_pin=$(git -C vc rev-list -1 --before="$pin_date" HEAD)
+            echo "Pinning vc bootstrap to ${vc_pin} (V_PIN date ${pin_date})"
+            git -C vc checkout --quiet "$vc_pin"
+            if [ ! -x thirdparty/tcc/tcc.exe ]; then
+              git clone --filter=blob:none --quiet --branch thirdparty-windows-amd64 https://github.com/vlang/tccbin thirdparty/tcc
+            fi
+            ./makev.bat --local
+          else
+            make
+          fi
         fi
         if [ -x ./v ]; then
           ./v --version

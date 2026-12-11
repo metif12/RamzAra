@@ -458,38 +458,15 @@ fn bare_oid_spki(alg_oid string, raw []u8) []u8 {
 	return der_seq(content)
 }
 
-// der_oid decodes an OID TLV into a dotted string.
+// der_oid decodes an OID TLV into a dotted string. Decoding is delegated
+// to oid_string (x509.v), which range-checks every base-128 subidentifier
+// against u64 overflow before accumulating and rejects non-minimal arcs.
 fn der_oid(tlv []u8) !(string, int) {
 	if tlv.len == 0 || tlv[0] != 0x06 {
 		return error('x509: expected OID')
 	}
 	hl, content_len := der_length(tlv, 1)!
 	content := tlv[1 + hl..1 + hl + content_len]
-	if content.len == 0 {
-		return error('x509: empty OID')
-	}
-	mut parts := []int{}
-	// first byte encodes two components
-	first := int(content[0])
-	parts << first / 40
-	parts << first % 40
-	mut i := 1
-	for i < content.len {
-		mut val := 0
-		for i < content.len && int(content[i]) >= 0x80 {
-			val = val * 128 + (int(content[i]) & 0x7f)
-			i++
-		}
-		if i < content.len {
-			val = val * 128 + int(content[i])
-			i++
-		}
-		parts << val
-	}
-	mut s := ''
-	for idx, p in parts {
-		if idx > 0 { s += '.' }
-		s += p.str()
-	}
+	s := oid_string(content)!
 	return s, 1 + hl + content_len
 }
