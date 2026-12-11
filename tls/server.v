@@ -337,12 +337,23 @@ fn (s &ServerHandshake) ticket_open_keys() [][]u8 {
 
 // load_ecdsa_key loads a SEC1 or PKCS#8 EC private key scalar with the
 // expected size, range-checked against the curve order.
+// wipe_bytes overwrites secret buffers with zeros (best effort).
+fn wipe_bytes(mut buf []u8) {
+	for i in 0 .. buf.len {
+		buf[i] = 0
+	}
+}
+
 fn load_ecdsa_key(der []u8, size int) ![]u8 {
-	seed := private_scalar_from_der(der)!
+	mut seed := private_scalar_from_der(der)!
 	if seed.len != size {
+		wipe_bytes(mut seed)
 		return error('tls: EC private key size does not match certificate curve')
 	}
-	ec_public_from_scalar(seed, ec_curve_for_scalar_len(size)!)!
+	ec_public_from_scalar(seed, ec_curve_for_scalar_len(size)!) or {
+		wipe_bytes(mut seed)
+		return err
+	}
 	return seed
 }
 
@@ -362,9 +373,16 @@ fn mldsa_alg_oid_matches(alg_val []u8, want mldsa.Kind) bool {
 	}
 }
 
-// parse_mldsa_private_key loads an ML-DSA private key from PKCS#8 DER.
-// OpenSSL encodes the privateKey OCTET STRING as SEQUENCE { OCTET STRING
-// seed(32), OCTET STRING expanded }; the seed regenerates the key.
+// parse_mldsa_private_key loads an ML-DSA private key from PKCS#8 DER,
+// supporting all three CHOICE arms of RFC 9881 / RFC 9935 for the
+// privateKey OCTET STRING:
+// - seed [0] IMPLICIT OCTET STRING (tag 0x80): regenerated via from_seed
+// - expandedKey OCTET STRING (tag 0x04): used as-is via from_bytes
+// - both SEQUENCE { OCTET STRING seed, OCTET STRING expandedKey } (0x30):
+//   regenerated from the seed
+// When `both` carries seed and expandedKey, the seed is authoritative and
+// the expanded bytes are not cross-checked here. Bare seed encodings
+// outside the CHOICE are rejected.
 fn parse_mldsa_private_key(der []u8, want mldsa.Kind) !mldsa.PrivateKey {
 	tag, content, consumed := der_tlv(der)!
 	if tag != 0x30 || consumed != der.len {
@@ -384,24 +402,50 @@ fn parse_mldsa_private_key(der []u8, want mldsa.Kind) !mldsa.PrivateKey {
 		return error('tls: ML-DSA key algorithm mismatch')
 	}
 	off += an
-	ktag, inner, _ := der_tlv(content[off..])!
+	ktag, inner, kn := der_tlv(content[off..])!
 	if ktag != 0x04 {
 		return error('tls: invalid PKCS#8 private key')
 	}
-	// Inner is usually SEQUENCE { seed, expanded }; accept a bare 32-byte
-	// seed as well.
-	if inner.len == 32 {
-		return mldsa.PrivateKey.from_seed(inner, want)
+	if off + kn != content.len {
+		return error('tls: trailing data after PKCS#8 private key')
 	}
-	itag, ival, _ := der_tlv(inner)!
-	if itag != 0x30 {
-		return error('tls: invalid ML-DSA private key encoding')
+	if inner.len == 0 {
+		return error('tls: empty ML-DSA private key')
 	}
-	stag, seed, _ := der_tlv(ival)!
-	if stag != 0x04 || seed.len != 32 {
-		return error('tls: invalid ML-DSA seed')
+	match inner[0] {
+		0x80 {
+			itag, seed, in_ := der_tlv(inner)!
+			if itag != 0x80 || in_ != inner.len || seed.len != 32 {
+				return error('tls: invalid ML-DSA seed')
+			}
+			return mldsa.PrivateKey.from_seed(seed, want)
+		}
+		0x04 {
+			itag, expanded, in_ := der_tlv(inner)!
+			if itag != 0x04 || in_ != inner.len {
+				return error('tls: invalid ML-DSA expanded key')
+			}
+			return mldsa.PrivateKey.from_bytes(expanded, want)
+		}
+		0x30 {
+			itag, ival, in_ := der_tlv(inner)!
+			if itag != 0x30 || in_ != inner.len {
+				return error('tls: invalid ML-DSA private key encoding')
+			}
+			stag, seed, sn := der_tlv(ival)!
+			if stag != 0x04 || seed.len != 32 {
+				return error('tls: invalid ML-DSA seed')
+			}
+			ktag2, _, kn2 := der_tlv(ival[sn..])!
+			if ktag2 != 0x04 || sn + kn2 != ival.len {
+				return error('tls: invalid ML-DSA expanded key')
+			}
+			return mldsa.PrivateKey.from_seed(seed, want)
+		}
+		else {
+			return error('tls: unsupported ML-DSA PKCS#8 privateKey tag 0x${inner[0]:02x}')
+		}
 	}
-	return mldsa.PrivateKey.from_seed(seed, want)
 }
 
 // slh_dsa_alg_oid_matches reports whether an AlgorithmIdentifier value is
