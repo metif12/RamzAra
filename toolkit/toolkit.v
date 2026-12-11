@@ -140,7 +140,7 @@ pub fn generate_self_signed(key_type string, cn string, dns []string, days int, 
 			}
 			priv := mldsa.PrivateKey.generate(kind)!
 			cert, cert_der := x509.generate_self_signed_mldsa(opts, priv, kind)!
-			key_pem := pem_encode('PRIVATE KEY', pkcs8_der(mldsa_oid(kind), priv.seed()))!
+			key_pem := pem_encode('PRIVATE KEY', pkcs8_der(mldsa_oid(kind), der_tlv(0x80, priv.seed())))!
 			return finish_pair(cert, cert_der, key_pem)!
 		}
 		else {
@@ -251,7 +251,7 @@ pub fn generate_csr(key_type string, cn string, dns []string) !CsrPair {
 			}
 			spki := x509.encode_spki(pubkey)!
 			csr, csr_der := x509.generate_csr(opts, spki, signer)!
-			key_pem := pem_encode('PRIVATE KEY', pkcs8_der(mldsa_oid(kind), priv.seed()))!
+			key_pem := pem_encode('PRIVATE KEY', pkcs8_der(mldsa_oid(kind), der_tlv(0x80, priv.seed())))!
 			return finish_csr_pair(csr, csr_der, key_pem)!
 		}
 		else {
