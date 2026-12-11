@@ -76,7 +76,8 @@ pub mut:
 	server_random []u8
 	// Ephemeral key material per offered group (parallel to offer_groups;
 	// X25519 uses echd_priv, ML-KEM uses mlkem_dk/ek below).
-	ecdhe_priv_p256 ?ecdsa.PrivateKey
+	ecdhe_priv_p256 ?[]u8
+	hybrid_p256_sk  []u8
 	ecdhe_priv_p384 ?ecdsa.PrivateKey
 	has_p256        bool
 	has_p384        bool
@@ -138,10 +139,28 @@ fn (mut h ClientHandshake) client_share_for(group u16) ![]u8 {
 		hybrid_key << ek.data
 		return key_share_entry(group, hybrid_key)
 	}
+	if group == named_group_secp256r1_mlkem768 {
+		mut ek := h.mlkem_ek
+		mut have := h.has_mlkem
+		if !have {
+			new_ek, new_dk := mlkem.generate_keypair(.ml_kem_768)!
+			h.mlkem_eks[group] = new_ek
+			h.mlkem_dks[group] = new_dk
+			ek = new_ek
+			have = true
+		}
+		p256_sk, p256_pub := p256_generate_keypair()!
+		h.hybrid_p256_sk = p256_sk
+		mut hybrid_key := []u8{}
+		hybrid_key << p256_pub
+		hybrid_key << ek.data
+		return key_share_entry(group, hybrid_key)
+	}
 	if group == named_group_secp256r1 {
-		_, priv := ecdsa.generate_key(ecdsa.CurveOptions{ nid: .prime256v1 })!
-		pub_bytes := priv.public_key()!.bytes()!
-		h.ecdhe_priv_p256 = priv
+		// Pure-V P-256 (secp256r1_pure.v); scalar bytes are stored for the
+		// ServerHello ECDHE derivation.
+		scalar, pub_bytes := p256_generate_keypair()!
+		h.ecdhe_priv_p256 = scalar
 		h.has_p256 = true
 		return key_share_entry(group, pub_bytes)
 	}
@@ -463,15 +482,24 @@ pub fn (mut h ClientHandshake) process_server_hello(sh_msg []u8) ! {
 			return error('tls: hybrid key exchange required')
 		}
 		shared = h.echd_priv.x25519(server_pub) or { return err }
+	} else if server_group == named_group_secp256r1_mlkem768 {
+		// hybrid: server_pub = P-256 pub (65) || ML-KEM ciphertext (1088).
+		dk := h.mlkem_dks[server_group] or { h.mlkem_dk }
+		if server_pub.len != 65 + 1088 {
+			return error('tls: bad hybrid key_share')
+		}
+		p_pub := server_pub[..65].clone()
+		ct_bytes := server_pub[65..].clone()
+		p_shared := p256_shared_secret(h.hybrid_p256_sk, p_pub) or { return err }
+		mlkem_ss := mlkem.decaps(dk, mlkem.Ciphertext{ data: ct_bytes }) or { return err }
+		shared << p_shared
+		shared << mlkem_ss
 	} else if server_group == named_group_secp256r1 {
-		priv := h.ecdhe_priv_p256 or { return error('tls: missing P-256 share') }
+		priv_scalar := h.ecdhe_priv_p256 or { return error('tls: missing P-256 share') }
 		if server_pub.len != 65 {
 			return error('tls: bad P-256 key_share')
 		}
-		peer := ecdsa.PublicKey.from_uncompressed_bytes(server_pub, ecdsa.CurveOptions{
-			nid: .prime256v1
-		}) or { return err }
-		shared = priv.derive_shared_secret(peer) or { return err }
+		shared = p256_shared_secret(priv_scalar, server_pub) or { return err }
 	} else if server_group == named_group_secp384r1 {
 		priv := h.ecdhe_priv_p384 or { return error('tls: missing P-384 share') }
 		if server_pub.len != 97 {

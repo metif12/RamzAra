@@ -666,6 +666,7 @@ fn (s &ServerHandshake) server_group_prefs() []u16 {
 		named_group_ffdhe2048,
 		named_group_ffdhe3072,
 		named_group_x25519_mlkem768,
+		named_group_secp256r1_mlkem768,
 		named_group_mlkem768,
 		named_group_mlkem1024,
 	]
@@ -710,14 +711,24 @@ fn (mut s ServerHandshake) do_server_share(group u16, client_pub []u8) !([]u8, [
 		entry << xb
 		return shared, entry
 	}
-	if group == named_group_secp256r1 || group == named_group_secp384r1 {
-		nid := if group == named_group_secp256r1 {
-			ecdsa.Nid.prime256v1
-		} else {
-			ecdsa.Nid.secp384r1
+	if group == named_group_secp256r1 {
+		if client_pub.len != 65 {
+			return error('tls: bad ECDHE key_share length')
 		}
-		want_len := if group == named_group_secp256r1 { 65 } else { 97 }
-		if client_pub.len != want_len {
+		// Pure-V P-256 (secp256r1_pure.v).
+		eph_sk, pub_bytes := p256_generate_keypair()!
+		shared := p256_shared_secret(eph_sk, client_pub)!
+		mut entry := []u8{}
+		entry << u8(group >> 8)
+		entry << u8(group)
+		entry << u8(pub_bytes.len >> 8)
+		entry << u8(pub_bytes.len)
+		entry << pub_bytes
+		return shared, entry
+	}
+	if group == named_group_secp384r1 {
+		nid := ecdsa.Nid.secp384r1
+		if client_pub.len != 97 {
 			return error('tls: bad ECDHE key_share length')
 		}
 		_, epriv := ecdsa.generate_key(ecdsa.CurveOptions{ nid: nid })!
@@ -767,6 +778,32 @@ fn (mut s ServerHandshake) do_server_share(group u16, client_pub []u8) !([]u8, [
 		shared << ss
 		mut hybrid_key := []u8{}
 		hybrid_key << xb
+		hybrid_key << ct.data
+		mut entry := []u8{}
+		entry << u8(group >> 8)
+		entry << u8(group)
+		entry << u8(hybrid_key.len >> 8)
+		entry << u8(hybrid_key.len)
+		entry << hybrid_key
+		return shared, entry
+	}
+	if group == named_group_secp256r1_mlkem768 {
+		if !s.has_mlkem {
+			return error('tls: hybrid key exchange unavailable')
+		}
+		if client_pub.len != 65 + 1184 {
+			return error('tls: bad hybrid key_share')
+		}
+		p_cpub := client_pub[..65].clone()
+		ek_bytes := client_pub[65..].clone()
+		eph_sk, eph_pub := p256_generate_keypair()!
+		p_shared := p256_shared_secret(eph_sk, p_cpub)!
+		ct, ss := mlkem.encaps(mlkem.EncapsulationKey{ data: ek_bytes, variant: .ml_kem_768 })!
+		mut shared := []u8{}
+		shared << p_shared
+		shared << ss
+		mut hybrid_key := []u8{}
+		hybrid_key << eph_pub
 		hybrid_key << ct.data
 		mut entry := []u8{}
 		entry << u8(group >> 8)
