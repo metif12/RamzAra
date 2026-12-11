@@ -1,6 +1,5 @@
 module tls
 
-import crypto.ecdsa
 import crypto.rand
 import metif12.ramzara.x509
 import time
@@ -78,7 +77,7 @@ pub mut:
 	// X25519 uses echd_priv, ML-KEM uses mlkem_dk/ek below).
 	ecdhe_priv_p256 ?[]u8
 	hybrid_p256_sk  []u8
-	ecdhe_priv_p384 ?ecdsa.PrivateKey
+	ecdhe_priv_p384 ?[]u8
 	has_p256        bool
 	has_p384        bool
 	ffdhe_priv      map[u16][]u8
@@ -134,9 +133,11 @@ fn (mut h ClientHandshake) client_share_for(group u16) ![]u8 {
 			ek = new_ek
 			have = true
 		}
+		// X25519MLKEM768 share order is ML-KEM first (draft-kwiatkowski
+		// tls-ecdhe-mlkem §3.1.1, historical; unlike SecP256r1MLKEM768).
 		mut hybrid_key := []u8{}
-		hybrid_key << pk_bytes
 		hybrid_key << ek.data
+		hybrid_key << pk_bytes
 		return key_share_entry(group, hybrid_key)
 	}
 	if group == named_group_secp256r1_mlkem768 {
@@ -165,9 +166,9 @@ fn (mut h ClientHandshake) client_share_for(group u16) ![]u8 {
 		return key_share_entry(group, pub_bytes)
 	}
 	if group == named_group_secp384r1 {
-		_, priv := ecdsa.generate_key(ecdsa.CurveOptions{ nid: .secp384r1 })!
-		pub_bytes := priv.public_key()!.bytes()!
-		h.ecdhe_priv_p384 = priv
+		// Pure-V P-384 (secp384r1_pure.v).
+		scalar, pub_bytes := p384_generate_keypair()!
+		h.ecdhe_priv_p384 = scalar
 		h.has_p384 = true
 		return key_share_entry(group, pub_bytes)
 	}
@@ -214,8 +215,8 @@ pub fn (mut h ClientHandshake) build_client_hello() ![]u8 {
 		}
 		if h.has_mlkem {
 			mut hybrid_key := []u8{}
-			hybrid_key << pk_bytes
 			hybrid_key << h.mlkem_ek.data
+			hybrid_key << pk_bytes
 			if h.pq_mode == .hybrid_prefer {
 				entries << key_share_entry(named_group_x25519, pk_bytes)
 				entries << key_share_entry(named_group_x25519_mlkem768, hybrid_key)
@@ -466,17 +467,18 @@ pub fn (mut h ClientHandshake) process_server_hello(sh_msg []u8) ! {
 
 	mut shared := []u8{}
 	if server_group == named_group_x25519_mlkem768 {
-		// hybrid: server_pub = X25519 pub (32) || ML-KEM ciphertext.
+		// hybrid: server_pub = ML-KEM ciphertext (1088) || X25519 pub (32),
+		// and the shared secret is ML-KEM || X25519 (draft-kwiatkowski §3).
 		dk := h.mlkem_dks[server_group] or { h.mlkem_dk }
-		if server_pub.len < 32 {
+		if server_pub.len != 1088 + 32 {
 			return error('tls: bad hybrid key_share')
 		}
-		x_pub := server_pub[..32].clone()
-		ct_bytes := server_pub[32..].clone()
+		ct_bytes := server_pub[..1088].clone()
+		x_pub := server_pub[1088..].clone()
 		x_shared := h.echd_priv.x25519(x_pub) or { return err }
 		mlkem_ss := mlkem.decaps(dk, mlkem.Ciphertext{ data: ct_bytes }) or { return err }
-		shared << x_shared
 		shared << mlkem_ss
+		shared << x_shared
 	} else if server_group == named_group_x25519 {
 		if h.pq_mode == .hybrid_require {
 			return error('tls: hybrid key exchange required')
@@ -501,14 +503,11 @@ pub fn (mut h ClientHandshake) process_server_hello(sh_msg []u8) ! {
 		}
 		shared = p256_shared_secret(priv_scalar, server_pub) or { return err }
 	} else if server_group == named_group_secp384r1 {
-		priv := h.ecdhe_priv_p384 or { return error('tls: missing P-384 share') }
+		priv_scalar := h.ecdhe_priv_p384 or { return error('tls: missing P-384 share') }
 		if server_pub.len != 97 {
 			return error('tls: bad P-384 key_share')
 		}
-		peer := ecdsa.PublicKey.from_uncompressed_bytes(server_pub, ecdsa.CurveOptions{
-			nid: .secp384r1
-		}) or { return err }
-		shared = priv.derive_shared_secret(peer) or { return err }
+		shared = p384_shared_secret(priv_scalar, server_pub) or { return err }
 	} else if server_group == named_group_ffdhe2048 || server_group == named_group_ffdhe3072 {
 		priv := h.ffdhe_priv[server_group] or { return error('tls: missing FFDHE share') }
 		shared = ffdhe_compute(priv, server_pub, server_group) or { return err }

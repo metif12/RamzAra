@@ -1,6 +1,6 @@
 module tls
 
-import crypto.ecdsa
+import crypto.ed25519
 import crypto.rand
 import crypto.pem
 import metif12.ramzara.slh_dsa
@@ -46,8 +46,8 @@ pub mut:
 	suite          CipherSuite
 	echd_priv      &curve25519.PrivateKey
 	key_kind       ServerKeyKind
-	ecdsa_priv     ecdsa.PrivateKey
-	ecdsa_pub      ecdsa.PublicKey
+	ecdsa_priv     []u8
+	ecdsa_pub      []u8
 	rsa_priv       RsaPrivateKey
 	mldsa_priv     mldsa.PrivateKey
 	slh_dsa_priv   slh_dsa.PrivateKey
@@ -77,7 +77,6 @@ pub mut:
 	hrr_group      u16
 	hrr_transcript []u8
 	// Ephemeral ECDHE (P-256/P-384) and FFDHE/ML-KEM state per flight.
-	ecdhe_nid      ecdsa.Nid
 	ecdhe_priv     []u8
 	ffdhe_priv     []u8
 	ffdhe_group    u16
@@ -125,20 +124,20 @@ pub mut:
 // new_server_handshake is a test/self-contained default; configure real certs via new_server_handshake_with_config.
 pub fn new_server_handshake(pq_mode PostQuantumMode) !ServerHandshake {
 	priv := curve25519.PrivateKey.new()!
-	pb, pv := ecdsa.generate_key()!
+	_, ed_priv := ed25519.generate_key()!
 	sr := crypto.rand.bytes(32)!
 	now := time.now()
-	_, cert_der := x509.generate_self_signed(x509.CertGenOptions{
+	_, cert_der := x509.generate_self_signed_ed25519(x509.CertGenOptions{
 		common_name: 'localhost'
 		dns_names:   ['localhost']
 		not_before:  now.add_days(-1)
 		not_after:   now.add_days(365)
-	}, pv)!
+	}, ed_priv)!
 	mut h := ServerHandshake{
 		pq_mode:       pq_mode
 		echd_priv:     priv
-		ecdsa_priv:    pv
-		ecdsa_pub:     pb
+		key_kind:      .ed25519
+		ed25519_priv:  []u8(ed_priv)
 		cert_chain:    [cert_der]
 		server_random: sr
 		ticket_key:    crypto.rand.bytes(32)!
@@ -162,16 +161,6 @@ fn config_pem_bytes(inline []u8, value string, in_memory bool, label string) ![]
 	}
 	contents := os.read_file(value) or { return error('tls: cannot read server ${label}') }
 	return contents.bytes()
-}
-
-// ecdsa_nid_for_scalar maps a private scalar length to its curve.
-fn ecdsa_nid_for_scalar(scalar []u8) !ecdsa.Nid {
-	return match scalar.len {
-		32 { ecdsa.Nid.prime256v1 }
-		48 { ecdsa.Nid.secp384r1 }
-		66 { ecdsa.Nid.secp521r1 }
-		else { return error('tls: unsupported EC private key size') }
-	}
 }
 
 fn private_scalar_from_sec1(data []u8) ![]u8 {
@@ -290,7 +279,7 @@ fn new_server_handshake_with_config(pq_mode PostQuantumMode, cfg Config) !Server
 	server.ed25519_priv = keys.ed25519_priv.clone()
 	if epriv := keys.ecdsa_priv {
 		server.ecdsa_priv = epriv
-		server.ecdsa_pub = epriv.public_key()!
+		server.ecdsa_pub = ec_public_from_scalar(epriv, ec_curve_for_key_kind(keys.kind)!)!
 	}
 	server.cert_chain = chain
 	if cfg.ticket_key.len == 32 {
@@ -346,15 +335,15 @@ fn (s &ServerHandshake) ticket_open_keys() [][]u8 {
 	return [][]u8{}
 }
 
-// load_ecdsa_key loads a SEC1 or PKCS#8 EC private key with the expected size.
-fn load_ecdsa_key(der []u8, size int) !ecdsa.PrivateKey {
+// load_ecdsa_key loads a SEC1 or PKCS#8 EC private key scalar with the
+// expected size, range-checked against the curve order.
+fn load_ecdsa_key(der []u8, size int) ![]u8 {
 	seed := private_scalar_from_der(der)!
 	if seed.len != size {
 		return error('tls: EC private key size does not match certificate curve')
 	}
-	return ecdsa.new_key_from_seed(seed, ecdsa.CurveOptions{
-		nid: ecdsa_nid_for_scalar(seed)!
-	})
+	ec_public_from_scalar(seed, ec_curve_for_scalar_len(size)!)!
+	return seed
 }
 
 // mldsa_alg_oid_matches reports whether an AlgorithmIdentifier value is
@@ -647,7 +636,7 @@ fn (mut s ServerHandshake) select_sni_credential(ch ClientHello) ! {
 	s.ed25519_priv = keys.ed25519_priv.clone()
 	if epriv := keys.ecdsa_priv {
 		s.ecdsa_priv = epriv
-		s.ecdsa_pub = epriv.public_key()!
+		s.ecdsa_pub = ec_public_from_scalar(epriv, ec_curve_for_key_kind(keys.kind)!)!
 	}
 	s.cert_chain = chain
 }
@@ -727,17 +716,12 @@ fn (mut s ServerHandshake) do_server_share(group u16, client_pub []u8) !([]u8, [
 		return shared, entry
 	}
 	if group == named_group_secp384r1 {
-		nid := ecdsa.Nid.secp384r1
 		if client_pub.len != 97 {
 			return error('tls: bad ECDHE key_share length')
 		}
-		_, epriv := ecdsa.generate_key(ecdsa.CurveOptions{ nid: nid })!
-		epub := epriv.public_key()!
-		pub_bytes := epub.bytes()!
-		peer := ecdsa.PublicKey.from_uncompressed_bytes(client_pub, ecdsa.CurveOptions{
-			nid: nid
-		})!
-		shared := epriv.derive_shared_secret(peer)!
+		// Pure-V P-384 (secp384r1_pure.v).
+		eph_sk, pub_bytes := p384_generate_keypair()!
+		shared := p384_shared_secret(eph_sk, client_pub)!
 		mut entry := []u8{}
 		entry << u8(group >> 8)
 		entry << u8(group)
@@ -764,21 +748,22 @@ fn (mut s ServerHandshake) do_server_share(group u16, client_pub []u8) !([]u8, [
 		if !s.has_mlkem {
 			return error('tls: hybrid key exchange unavailable')
 		}
-		if client_pub.len < 32 {
+		// draft-kwiatkowski §3: ML-KEM part first in shares and secret.
+		if client_pub.len != 1184 + 32 {
 			return error('tls: bad hybrid key_share')
 		}
 		srv_pub := s.echd_priv.public_key()!
 		xb := srv_pub.bytes()!
-		x_cpub := client_pub[..32].clone()
-		ek_bytes := client_pub[32..].clone()
+		ek_bytes := client_pub[..1184].clone()
+		x_cpub := client_pub[1184..].clone()
 		x_shared := s.echd_priv.x25519(x_cpub)!
 		ct, ss := mlkem.encaps(mlkem.EncapsulationKey{ data: ek_bytes, variant: .ml_kem_768 })!
 		mut shared := []u8{}
-		shared << x_shared
 		shared << ss
+		shared << x_shared
 		mut hybrid_key := []u8{}
-		hybrid_key << xb
 		hybrid_key << ct.data
+		hybrid_key << xb
 		mut entry := []u8{}
 		entry << u8(group >> 8)
 		entry << u8(group)
