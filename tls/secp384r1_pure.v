@@ -49,26 +49,23 @@ fn fe384_from_limbs(l []u32) Fe384 {
 }
 
 // fe384_reduce folds a wide signed-limb value (base 2^32, 24 limbs) modulo
-// p, normalizes carries, and applies a branchless conditional subtraction.
+// p with a fixed, unconditional number of folding passes (keeping the
+// operation sequence independent of secret-derived limb values), normalizes
+// carries, and applies a branchless conditional subtraction.
 fn fe384_reduce(mut x [24]i64) Fe384 {
 	for i := 23; i >= 12; i-- {
 		v := x[i]
-		if v != 0 {
-			x[i] = 0
-			x[i - 8] += v
-			x[i - 9] += v
-			x[i - 11] -= v
-			x[i - 12] += v
-		}
+		x[i] = 0
+		x[i - 8] += v
+		x[i - 9] += v
+		x[i - 11] -= v
+		x[i - 12] += v
 	}
 	for _ in 0 .. 6 {
 		for i in 0 .. 12 {
 			carry := x[i] >> 32
 			x[i] &= 0xffffffff
 			x[i + 1] += carry
-		}
-		if x[12] == 0 {
-			break
 		}
 		v := x[12]
 		x[12] = 0

@@ -49,26 +49,23 @@ fn fe256_from_limbs(l []u32) Fe256 {
 }
 
 // fe256_reduce folds a wide signed-limb value (base 2^32, 16 limbs) modulo
-// p, normalizes carries, and applies a branchless conditional subtraction.
+// p with a fixed, unconditional number of folding passes (keeping the
+// operation sequence independent of secret-derived limb values), normalizes
+// carries, and applies a branchless conditional subtraction.
 fn fe256_reduce(mut x [16]i64) Fe256 {
 	for i := 15; i >= 8; i-- {
 		v := x[i]
-		if v != 0 {
-			x[i] = 0
-			x[i - 1] += v
-			x[i - 2] -= v
-			x[i - 5] -= v
-			x[i - 8] += v
-		}
+		x[i] = 0
+		x[i - 1] += v
+		x[i - 2] -= v
+		x[i - 5] -= v
+		x[i - 8] += v
 	}
 	for _ in 0 .. 6 {
 		for i in 0 .. 8 {
 			carry := x[i] >> 32
 			x[i] &= 0xffffffff
 			x[i + 1] += carry
-		}
-		if x[8] == 0 {
-			break
 		}
 		v := x[8]
 		x[8] = 0
