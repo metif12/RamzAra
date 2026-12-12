@@ -384,14 +384,25 @@ fn sample_ntt(rho []u8, i int, j int) Poly {
 	mut ctr := 0
 	mut buf := shake128_xof(input, 3 * 256)
 	mut pos := 0
+	// FIPS 203 Algorithm 7: three squeeze bytes yield two 12-bit values
+	// (d1 from b0 and the low nibble of b1; d2 from the high nibble of b1
+	// and b2), each accepted iff < q.
 	for ctr < n {
-		if pos + 2 > buf.len {
+		if pos + 3 > buf.len {
 			buf = shake128_xof(input, buf.len + 3 * 256)
 		}
-		d := int(buf[pos]) | (int(buf[pos + 1]) << 8)
-		pos += 2
-		if d < q {
-			out[ctr] = d
+		b0 := int(buf[pos])
+		b1 := int(buf[pos + 1])
+		b2 := int(buf[pos + 2])
+		pos += 3
+		d1 := b0 | ((b1 & 0x0f) << 8)
+		d2 := (b1 >> 4) | (b2 << 4)
+		if d1 < q {
+			out[ctr] = d1
+			ctr++
+		}
+		if d2 < q && ctr < n {
+			out[ctr] = d2
 			ctr++
 		}
 	}
@@ -444,18 +455,23 @@ fn kpke_keygen_params(p MlKemParams, d []u8) !([]u8, []u8) {
 		e_hat[i] = e[i]
 		ntt(mut e_hat[i])
 	}
+	// t = A*s + e in the time domain, then NTT. (Plain componentwise
+	// multiplication of NTT coefficients is not FIPS 203 base-case
+	// multiplication; the previous componentwise accumulation here was
+	// self-consistent but non-standard.)
 	mut t_hat := PolyVec{}
 	for i in 0 .. kk {
-		mut acc := Poly{}
+		mut t := Poly{}
 		for j in 0 .. kk {
-			for l in 0 .. n {
-				acc[l] = (acc[l] + a[i][j][l] * s_hat[j][l]) % q
-			}
+			mut a_time := a[i][j]
+			inv_ntt(mut a_time)
+			t = poly_add(t, poly_mul(a_time, s[j]))
 		}
-		for l in 0 .. n {
-			t_hat[i][l] = (acc[l] + e_hat[i][l]) % q
-		}
+		t = poly_add(t, e[i])
+		ntt(mut t)
+		t_hat[i] = t
 	}
+	_ = e_hat
 	mut ek := []u8{}
 	for i in 0 .. kk {
 		ek << poly_to_bytes(t_hat[i])
@@ -520,35 +536,30 @@ fn kpke_encrypt_params(p MlKemParams, ek []u8, m []u8, r []u8) ![]u8 {
 	b2 := shake256_xof(inbuf2, 64 * eta2_)
 	e2 := sample_cbd2(b2)
 
-	mut r_hat := PolyVec{}
-	for i in 0 .. kk {
-		r_hat[i] = rr[i]
-		ntt(mut r_hat[i])
-	}
+	// u = A^T*r + e1 and v = t*r + e2 + m in the time domain (see the
+	// base-case multiplication note in kpke_keygen_params).
 	mut u := PolyVec{}
 	for i in 0 .. kk {
 		mut acc := Poly{}
 		for j in 0 .. kk {
-			for l in 0 .. n {
-				acc[l] = (acc[l] + a[j][i][l] * r_hat[j][l]) % q
-			}
+			mut a_time := a[j][i]
+			inv_ntt(mut a_time)
+			acc = poly_add(acc, poly_mul(a_time, rr[j]))
 		}
-		inv_ntt(mut acc)
 		u[i] = poly_add(acc, e1[i])
 	}
-	mut acc := Poly{}
+	mut v_time := Poly{}
 	for i in 0 .. kk {
-		for l in 0 .. n {
-			acc[l] = (acc[l] + t_hat[i][l] * r_hat[i][l]) % q
-		}
+		mut t_time := t_hat[i]
+		inv_ntt(mut t_time)
+		v_time = poly_add(v_time, poly_mul(t_time, rr[i]))
 	}
-	inv_ntt(mut acc)
 	mut m_poly := Poly{}
 	for i in 0 .. n {
 		bit := (int(m[i / 8]) >> (i % 8)) & 1
 		m_poly[i] = decompress(bit, 1)
 	}
-	mut v := poly_add(acc, e2)
+	mut v := poly_add(v_time, e2)
 	v = poly_add(v, m_poly)
 
 	mut ct := []u8{}
@@ -582,19 +593,13 @@ fn kpke_decrypt_params(p MlKemParams, dk []u8, ct []u8) ![]u8 {
 	vl := n * dv_ / 8
 	v := poly_decompress(ct[uoff..uoff + vl], dv_)
 
-	mut u_hat := PolyVec{}
+	// w = v - s*u in the time domain (see kpke_keygen_params note).
+	mut w := v
 	for i in 0 .. kk {
-		u_hat[i] = u[i]
-		ntt(mut u_hat[i])
+		mut s_time := s_hat[i]
+		inv_ntt(mut s_time)
+		w = poly_sub(w, poly_mul(s_time, u[i]))
 	}
-	mut acc := Poly{}
-	for i in 0 .. kk {
-		for l in 0 .. n {
-			acc[l] = (acc[l] + s_hat[i][l] * u_hat[i][l]) % q
-		}
-	}
-	inv_ntt(mut acc)
-	mut w := poly_sub(v, acc)
 	mut m := []u8{len: 32}
 	for i in 0 .. n {
 		bit := compress(w[i], 1)

@@ -1,6 +1,5 @@
 module tls
 
-import crypto.ecdsa
 import crypto.ed25519
 import crypto.pem
 import crypto.sha256
@@ -29,7 +28,7 @@ import x.crypto.mldsa
 pub struct CredentialKeys {
 pub mut:
 	kind         ServerKeyKind
-	ecdsa_priv   ?ecdsa.PrivateKey
+	ecdsa_priv   ?[]u8
 	rsa_priv     RsaPrivateKey
 	mldsa_priv   mldsa.PrivateKey
 	slh_dsa_priv slh_dsa.PrivateKey
@@ -70,8 +69,7 @@ fn load_credential_keys(key_block pem.Block, leaf_public x509.PublicKey) !Creden
 				return error('tls: ECDSA key must be SEC1 or PKCS#8 PEM')
 			}
 			priv := load_ecdsa_key(key_block.data, 32)!
-			pb := priv.public_key()!
-			if subtle.constant_time_compare(pb.bytes()!, leaf_public.point) != 1 {
+			if subtle.constant_time_compare(ec_public_from_scalar(priv, .p256)!, leaf_public.point) != 1 {
 				return error('tls: certificate and private key do not match')
 			}
 			return CredentialKeys{
@@ -84,8 +82,7 @@ fn load_credential_keys(key_block pem.Block, leaf_public x509.PublicKey) !Creden
 				return error('tls: ECDSA key must be SEC1 or PKCS#8 PEM')
 			}
 			priv := load_ecdsa_key(key_block.data, 48)!
-			pb := priv.public_key()!
-			if subtle.constant_time_compare(pb.bytes()!, leaf_public.point) != 1 {
+			if subtle.constant_time_compare(ec_public_from_scalar(priv, .p384)!, leaf_public.point) != 1 {
 				return error('tls: certificate and private key do not match')
 			}
 			return CredentialKeys{
@@ -98,8 +95,7 @@ fn load_credential_keys(key_block pem.Block, leaf_public x509.PublicKey) !Creden
 				return error('tls: ECDSA key must be SEC1 or PKCS#8 PEM')
 			}
 			priv := load_ecdsa_key(key_block.data, 66)!
-			pb := priv.public_key()!
-			if subtle.constant_time_compare(pb.bytes()!, leaf_public.point) != 1 {
+			if subtle.constant_time_compare(ec_public_from_scalar(priv, .p521)!, leaf_public.point) != 1 {
 				return error('tls: certificate and private key do not match')
 			}
 			return CredentialKeys{
@@ -265,13 +261,13 @@ fn parse_ed25519_private_key(der []u8) !ed25519.PrivateKey {
 // Ed25519 signs directly (no pre-hash), ML-DSA signs directly, SLH-DSA
 // signs hedged pure (like ML-DSA's randomized signing), RSA uses PKCS#1
 // v1.5 or PSS.
-pub fn sign_cv_with(kind ServerKeyKind, scheme u16, ecdsa_priv ?ecdsa.PrivateKey, rsa_priv RsaPrivateKey, mldsa_priv mldsa.PrivateKey, slh_dsa_priv slh_dsa.PrivateKey, content []u8) ![]u8 {
+pub fn sign_cv_with(kind ServerKeyKind, scheme u16, ecdsa_priv ?[]u8, rsa_priv RsaPrivateKey, mldsa_priv mldsa.PrivateKey, slh_dsa_priv slh_dsa.PrivateKey, content []u8) ![]u8 {
 	return sign_cv_with_ed(kind, scheme, ecdsa_priv, rsa_priv, mldsa_priv, slh_dsa_priv,
 		[]u8{}, content)
 }
 
 // sign_cv_with_ed is sign_cv_with plus an Ed25519 private key slot.
-pub fn sign_cv_with_ed(kind ServerKeyKind, scheme u16, ecdsa_priv ?ecdsa.PrivateKey, rsa_priv RsaPrivateKey, mldsa_priv mldsa.PrivateKey, slh_dsa_priv slh_dsa.PrivateKey, ed_priv []u8, content []u8) ![]u8 {
+pub fn sign_cv_with_ed(kind ServerKeyKind, scheme u16, ecdsa_priv ?[]u8, rsa_priv RsaPrivateKey, mldsa_priv mldsa.PrivateKey, slh_dsa_priv slh_dsa.PrivateKey, ed_priv []u8, content []u8) ![]u8 {
 	match kind {
 		.ed25519 {
 			if scheme != u16(0x0807) {
@@ -285,7 +281,8 @@ pub fn sign_cv_with_ed(kind ServerKeyKind, scheme u16, ecdsa_priv ?ecdsa.Private
 		}
 		.ecdsa_p256, .ecdsa_p384, .ecdsa_p521 {
 			priv := ecdsa_priv or { return error('tls: missing EC private key') }
-			return priv.sign(content, ecdsa.SignerOpts{}) or { return err }
+			curve := ec_curve_for_key_kind(kind)!
+			return ecdsa_pure_sign_with_hash(priv, curve, curve.default_hash(), content)
 		}
 		.mldsa_44, .mldsa_65, .mldsa_87 {
 			return mldsa_priv.sign(content, mldsa.SignerOpts{}) or { return err }

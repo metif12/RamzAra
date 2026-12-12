@@ -1,6 +1,5 @@
 module tls
 
-import crypto.ecdsa
 import metif12.ramzara.x509
 
 // Minimal DER TLV reader. Returns (tag, value slice, bytes consumed).
@@ -287,7 +286,7 @@ pub fn verify_client_chain(chain [][]u8, roots []x509.Certificate) !x509.PublicK
 
 // extract_ecdsa_pubkey extracts a P-256 public key from subjectPublicKeyInfo.
 // extract_ecdsa_pubkey only supports uncompressed P-256 (prime256v1) points.
-pub fn extract_ecdsa_pubkey(cert_der []u8) !ecdsa.PublicKey {
+pub fn extract_ecdsa_pubkey(cert_der []u8) ![]u8 {
 	// Certificate ::= SEQUENCE { tbs, sigAlg, sig }
 	tag, cert_val, _ := der_tlv(cert_der) or { return err }
 	if tag != 0x30 {
@@ -348,5 +347,6 @@ pub fn extract_ecdsa_pubkey(cert_der []u8) !ecdsa.PublicKey {
 	if pub_bytes.len != 65 || pub_bytes[0] != 0x04 {
 		return error('der: expected uncompressed P-256 point')
 	}
-	return ecdsa.PublicKey.from_uncompressed_bytes(pub_bytes, ecdsa.CurveOptions{}) or { return err }
+	ec_point_from_bytes(pub_bytes, .p256) or { return err }
+	return pub_bytes
 }

@@ -2,6 +2,7 @@ module tls
 
 import crypto.aes
 import crypto.ecdsa
+import crypto.ed25519
 import crypto.sha256
 import metif12.ramzara.x509
 import time
@@ -704,7 +705,7 @@ fn test_guard_rfc_cert_verify() {
 	cv_parsed, _ := parse_handshake_message(msgs[3]) or { panic(err) }
 	assert cv_parsed.typ == .certificate_verify
 	scheme, sig := parse_cert_verify_sig(cv_parsed.body) or { panic(err) }
-	assert scheme == u16(0x0403)
+	assert scheme == u16(0x0807)
 	th := sha256.sum256(transcript)
 	mut content := []u8{}
 	for _ in 0 .. 64 {
@@ -713,6 +714,6 @@ fn test_guard_rfc_cert_verify() {
 	content << 'TLS 1.3, server CertificateVerify'.bytes()
 	content << u8(0)
 	content << th
-	ok := server.ecdsa_pub.verify(content, sig, ecdsa.SignerOpts{}) or { panic(err) }
+	ok := ed25519.verify(server.ed25519_priv[32..], content, sig) or { panic(err) }
 	assert ok, 'RFC content must verify against the server flight'
 }

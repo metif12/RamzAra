@@ -1,9 +1,6 @@
 module tls
 
-import crypto.ecdsa
 import crypto.ed25519
-import crypto.sha256
-import crypto.sha512
 import metif12.ramzara.slh_dsa
 import metif12.ramzara.x509
 import math.big
@@ -27,47 +24,8 @@ fn ecdsa_sigalg_hash(sigalg_val []u8) !RsaHash {
 	return error('tls: unsupported certificate signature algorithm')
 }
 
-// ecdsa_nid_for_point maps an uncompressed point length to its curve.
-fn ecdsa_nid_for_point(point []u8) !ecdsa.Nid {
-	return match point.len {
-		65 { ecdsa.Nid.prime256v1 }
-		97 { ecdsa.Nid.secp384r1 }
-		133 { ecdsa.Nid.secp521r1 }
-		else { return error('tls: bad EC point length') }
-	}
-}
-
-// ecdsa_custom_opts builds SignerOpts that hash exactly once with h,
-// regardless of the key curve. This gives exact OID semantics for every
-// curve/hash combination (cross-combos included).
-fn ecdsa_custom_opts(h RsaHash) ecdsa.SignerOpts {
-	return match h {
-		.sha256 {
-			ecdsa.SignerOpts{
-				hash_config:        .with_custom_hash
-				allow_custom_hash:  true
-				allow_smaller_size: true
-				custom_hash:        sha256.new()
-			}
-		}
-		.sha384 {
-			ecdsa.SignerOpts{
-				hash_config:        .with_custom_hash
-				allow_custom_hash:  true
-				allow_smaller_size: true
-				custom_hash:        sha512.new384()
-			}
-		}
-		.sha512 {
-			ecdsa.SignerOpts{
-				hash_config:        .with_custom_hash
-				allow_custom_hash:  true
-				allow_smaller_size: true
-				custom_hash:        sha512.new()
-			}
-		}
-	}
-}
+// (Curve/hash selection for ECDSA verification lives in ecdsa_pure.v;
+// the TBS digest is computed exactly once with the OID-mandated hash.)
 
 // verify_cert_signature_ecdsa verifies a certificate signature against a
 // P-256/P-384/P-521 parent key.
@@ -100,12 +58,9 @@ pub fn verify_cert_signature_ecdsa(child_der []u8, parent_point []u8) ! {
 	}
 	sig := sig_val[1..].clone()
 
-	nid := ecdsa_nid_for_point(parent_point) or { return err }
-	parent_pk := ecdsa.PublicKey.from_uncompressed_bytes(parent_point, ecdsa.CurveOptions{
-		nid: nid
-	}) or { return err }
-	ok := parent_pk.verify(tbs_raw, sig, ecdsa_custom_opts(h)) or { return err }
-	if !ok {
+	curve := ec_curve_for_point_len(parent_point.len)!
+	ec_point_from_bytes(parent_point, curve) or { return err }
+	if !ecdsa_pure_verify_digest(parent_point, curve, rsa_hash_bytes(h, tbs_raw), sig) {
 		return error(error_bad_signature)
 	}
 }
@@ -393,11 +348,8 @@ pub fn verify_certificate_verify(cv_body []u8, pk x509.PublicKey, content []u8) 
 		u16(0x0403) {
 			match pk {
 				x509.EcdsaP256PublicKey {
-					epk := ecdsa.PublicKey.from_uncompressed_bytes(pk.point, ecdsa.CurveOptions{}) or {
-						return err
-					}
-					ok := epk.verify(content, sig, ecdsa.SignerOpts{}) or { return err }
-					if !ok {
+					ec_point_from_bytes(pk.point, .p256) or { return err }
+					if !ecdsa_pure_verify_with_hash(pk.point, .p256, .sha256, content, sig) {
 						return error('tls: certificate verify failed')
 					}
 				}
@@ -409,11 +361,8 @@ pub fn verify_certificate_verify(cv_body []u8, pk x509.PublicKey, content []u8) 
 		u16(0x0503) {
 			match pk {
 				x509.EcdsaP384PublicKey {
-					epk := ecdsa.PublicKey.from_uncompressed_bytes(pk.point, ecdsa.CurveOptions{
-						nid: .secp384r1
-					}) or { return err }
-					ok := epk.verify(content, sig, ecdsa.SignerOpts{}) or { return err }
-					if !ok {
+					ec_point_from_bytes(pk.point, .p384) or { return err }
+					if !ecdsa_pure_verify_with_hash(pk.point, .p384, .sha384, content, sig) {
 						return error('tls: certificate verify failed')
 					}
 				}
@@ -425,11 +374,8 @@ pub fn verify_certificate_verify(cv_body []u8, pk x509.PublicKey, content []u8) 
 		u16(0x0603) {
 			match pk {
 				x509.EcdsaP521PublicKey {
-					epk := ecdsa.PublicKey.from_uncompressed_bytes(pk.point, ecdsa.CurveOptions{
-						nid: .secp521r1
-					}) or { return err }
-					ok := epk.verify(content, sig, ecdsa.SignerOpts{}) or { return err }
-					if !ok {
+					ec_point_from_bytes(pk.point, .p521) or { return err }
+					if !ecdsa_pure_verify_with_hash(pk.point, .p521, .sha512, content, sig) {
 						return error('tls: certificate verify failed')
 					}
 				}
